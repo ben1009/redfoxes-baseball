@@ -16,6 +16,7 @@
   const DEBOUNCE_MS = 200;
   const MAX_RESULTS = 10;
   const API_TIMEOUT_MS = 8000;
+  const LOCAL_PAGE_TIMEOUT_MS = 6000;
   const LOCAL_SEARCH_PAGES = [
     { path: 'index.html', title: '烈光少棒赤狐队 | 首页' },
     { path: 'u10_rules.html', title: '猛虎杯 U10 竞赛章程' },
@@ -439,12 +440,14 @@
 
       const localResults = await searchLocalPages(query);
       if (abortController === currentController) {
-        renderResults(localResults, query);
+        renderResults(localResults, sanitizeLocalQuery(query));
       }
     } catch (err) {
       if (err.name === 'AbortError') return;
-      resultsContainer.innerHTML =
-        '<div class="search-error">搜索服务暂时不可用，请稍后再试</div>';
+      if (abortController === currentController) {
+        resultsContainer.innerHTML =
+          '<div class="search-error">搜索服务暂时不可用，请稍后再试</div>';
+      }
     } finally {
       window.clearTimeout(timeoutId);
       // Only hide the spinner and clear the controller if this request
@@ -460,44 +463,64 @@
   function loadLocalIndex() {
     if (!localIndexPromise) {
       localIndexPromise = Promise.allSettled(LOCAL_SEARCH_PAGES.map(async (page) => {
-        const response = await fetch(new URL(page.path, document.baseURI).href, {
-          credentials: 'same-origin',
-        });
-        if (!response.ok) throw new Error(`Unable to load ${page.path}`);
+        const controller = new AbortController();
+        const timeoutId = window.setTimeout(() => controller.abort(), LOCAL_PAGE_TIMEOUT_MS);
+        try {
+          const response = await fetch(new URL(page.path, document.baseURI).href, {
+            credentials: 'same-origin',
+            signal: controller.signal,
+          });
+          if (!response.ok) throw new Error(`Unable to load ${page.path}`);
 
-        const html = await response.text();
-        const parsed = new DOMParser().parseFromString(html, 'text/html');
-        const content = parsed.querySelector('main') ||
-          parsed.querySelector('.container') || parsed.body;
-        content.querySelectorAll(
-          'script, style, nav, footer, iframe, .search-modal, .image-modal'
-        ).forEach((element) => element.remove());
+          const html = await response.text();
+          const parsed = new DOMParser().parseFromString(html, 'text/html');
+          const content = parsed.querySelector('main') ||
+            parsed.querySelector('.container') || parsed.body;
+          const pageHeader = parsed.querySelector('header');
+          const pageHeaderText = pageHeader
+            ? (pageHeader.innerText || pageHeader.textContent || '').replace(/\s+/g, ' ').trim()
+            : '';
+          if (pageHeader && content.contains(pageHeader)) pageHeader.remove();
+          content.querySelectorAll(
+            'script, style, nav, footer, iframe, .search-modal, .image-modal'
+          ).forEach((element) => element.remove());
 
-        const sections = Array.from(content.querySelectorAll('section[id]'))
-          .filter((section) => !section.parentElement.closest('section[id]'));
-        const targets = sections.length > 0 ? sections : [content];
+          const sections = Array.from(content.querySelectorAll('section'))
+            .filter((section) => !section.parentElement.closest('section'));
+          const targets = sections.length > 0 ? sections : [content];
 
-        return targets.map((target) => {
-          const heading = target.querySelector('h1, h2, h3');
-          const body = (target.innerText || target.textContent || '')
-            .replace(/\s+/g, ' ')
-            .trim();
-          return {
-            page_path: page.path,
-            page_title: parsed.title || page.title,
-            section_id: target.id || '',
-            heading: heading ? heading.textContent.trim() : '',
-            body,
-          };
-        }).filter((chunk) => chunk.body);
+          return targets.map((target) => {
+            const heading = target.querySelector('h1, h2, h3');
+            const sectionText = target.innerText || target.textContent || '';
+            const body = [pageHeaderText, sectionText]
+              .filter(Boolean)
+              .join(' ')
+              .replace(/\s+/g, ' ')
+              .trim();
+            return {
+              page_path: page.path,
+              page_title: parsed.title || page.title,
+              section_id: target.id || '',
+              heading: heading ? heading.textContent.trim() : '',
+              body,
+            };
+          }).filter((chunk) => chunk.body);
+        } finally {
+          window.clearTimeout(timeoutId);
+        }
       }));
 
       localIndexPromise = localIndexPromise.then((settled) => {
+        const failedLoads = settled.filter((result) => result.status === 'rejected').length;
         const chunks = settled
           .filter((result) => result.status === 'fulfilled')
           .flatMap((result) => result.value);
         if (chunks.length === 0) {
           throw new Error('No local pages could be loaded');
+        }
+        if (failedLoads > 0) {
+          console.warn(`Local search index is incomplete (${failedLoads} page loads failed); retrying on the next search`);
+          localIndexPromise = null;
         }
         return chunks;
       }).catch((error) => {
@@ -510,7 +533,7 @@
 
   async function searchLocalPages(query) {
     const chunks = await loadLocalIndex();
-    const terms = query.toLocaleLowerCase().split(/\s+/).filter(Boolean);
+    const terms = sanitizeLocalQuery(query).toLocaleLowerCase().split(/\s+/).filter(Boolean);
     if (terms.length === 0) return [];
 
     const matches = [];
@@ -553,6 +576,10 @@
     return matches
       .sort((a, b) => b.score - a.score)
       .slice(0, MAX_RESULTS);
+  }
+
+  function sanitizeLocalQuery(query) {
+    return query.replace(/[<>]/g, '').trim().slice(0, 200);
   }
 
   function buildLocalExcerpt(body, terms) {
