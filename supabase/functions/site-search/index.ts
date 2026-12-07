@@ -13,6 +13,9 @@ const ALLOWED_ORIGINS = [
 const GEMINI_MODEL = "gemini-embedding-2";
 const GEMINI_URL = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:embedContent`;
 const TARGET_DIM = 1536;
+const RATE_LIMIT_WINDOW_SECONDS = 60;
+const RATE_LIMIT_MAX_QUERIES = 30;
+const localRateLimitWindows = new Map<string, { count: number; expiresAt: number }>();
 
 function getCorsHeaders(request: Request) {
   const origin = request.headers.get("origin");
@@ -116,26 +119,55 @@ async function redisCommand(parts: string[]) {
 async function isRateLimited(request: Request) {
   const ip = getRequestIp(request);
   const key = `rate_search:${ip}`;
-  const windowSeconds = 60;
-  const maxQueries = 30;
+  try {
+    // Atomically initialise the counter with TTL on first creation.
+    // This avoids the race condition where incr succeeds but expire
+    // never runs (e.g. process crash), leaving a permanent key.
+    const initialized = await redisCommand([
+      "set",
+      key,
+      "1",
+      "nx",
+      "ex",
+      RATE_LIMIT_WINDOW_SECONDS.toString(),
+    ]);
+    if (initialized === "OK") {
+      return false;
+    }
 
-  // Atomically initialise the counter with TTL on first creation.
-  // This avoids the race condition where incr succeeds but expire
-  // never runs (e.g. process crash), leaving a permanent key.
-  const initialized = await redisCommand([
-    "set",
-    key,
-    "1",
-    "nx",
-    "ex",
-    windowSeconds.toString(),
-  ]);
-  if (initialized === "OK") {
-    return false;
+    const current = await redisCommand(["incr", key]);
+    return current > RATE_LIMIT_MAX_QUERIES;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Unknown error";
+    console.warn("Upstash unavailable; using instance-local search rate limit:", message);
+    return isLocallyRateLimited(key);
+  }
+}
+
+function isLocallyRateLimited(key: string) {
+  const now = Date.now();
+  const window = localRateLimitWindows.get(key);
+
+  if (window && window.expiresAt > now) {
+    window.count++;
+    return window.count > RATE_LIMIT_MAX_QUERIES;
   }
 
-  const current = await redisCommand(["incr", key]);
-  return current > maxQueries;
+  if (localRateLimitWindows.size >= 1000) {
+    for (const [entryKey, entry] of localRateLimitWindows) {
+      if (entry.expiresAt <= now) localRateLimitWindows.delete(entryKey);
+    }
+    if (localRateLimitWindows.size >= 1000) {
+      const oldestKey = localRateLimitWindows.keys().next().value;
+      if (oldestKey) localRateLimitWindows.delete(oldestKey);
+    }
+  }
+
+  localRateLimitWindows.set(key, {
+    count: 1,
+    expiresAt: now + RATE_LIMIT_WINDOW_SECONDS * 1000,
+  });
+  return false;
 }
 
 function truncateEmbedding(embedding: number[], targetDim: number): number[] {
