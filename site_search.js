@@ -440,7 +440,7 @@
 
       const localResults = await searchLocalPages(query);
       if (abortController === currentController) {
-        renderResults(localResults, sanitizeLocalQuery(query));
+        renderResults(localResults, sanitizeLocalQuery(query), true);
       }
     } catch (err) {
       if (err.name === 'AbortError') return;
@@ -593,11 +593,22 @@
     return `${start > 0 ? '…' : ''}${body.slice(start, end)}${end < body.length ? '…' : ''}`;
   }
 
-  function renderResults(results, query) {
+  function renderResults(results, query, isLocalFallback = false) {
     activeIndex = -1;
+    resultsContainer.innerHTML = '';
+
+    if (isLocalFallback) {
+      const notice = document.createElement('div');
+      notice.className = 'search-error';
+      notice.textContent = '搜索服务暂时不可用，以下为本地搜索结果';
+      resultsContainer.appendChild(notice);
+    }
 
     if (results.length === 0) {
-      resultsContainer.innerHTML = '<div class="search-empty">未找到相关结果</div>';
+      const emptyState = document.createElement('div');
+      emptyState.className = 'search-empty';
+      emptyState.textContent = '未找到相关结果';
+      resultsContainer.appendChild(emptyState);
       return;
     }
 
@@ -635,7 +646,6 @@
       frag.appendChild(a);
     });
 
-    resultsContainer.innerHTML = '';
     resultsContainer.appendChild(frag);
   }
 
