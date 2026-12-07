@@ -431,6 +431,13 @@ describe('Search UI Tests', () => {
             const result = await page.$('.search-result');
             const href = await result.getAttribute('href');
             expect(href).toContain('open_tournament_player_analysis.html');
+
+            await input.fill('xyznonexistent');
+            await page.waitForSelector('.search-empty', { timeout: 10000 });
+            const outageNotice = await page.$('.search-error');
+            expect(outageNotice).not.toBeNull();
+            const outageNoticeText = await outageNotice.textContent();
+            expect(outageNoticeText).toBe('搜索服务暂时不可用，以下为本地搜索结果');
         }));
 
         test('clearing input aborts pending request and hides spinner', async () => withBrowser(async () => {
