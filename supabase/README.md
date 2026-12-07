@@ -41,14 +41,15 @@ Set these on the Supabase project before deploying the functions:
 
 - `SUPABASE_URL`
 - `SUPABASE_SERVICE_ROLE_KEY`
-- `UPSTASH_REDIS_REST_URL`
-- `UPSTASH_REDIS_REST_TOKEN`
-- `GEMINI_API_KEY` (required for `site-search`)
+- `UPSTASH_REDIS_REST_URL` (required by `sponsor-likes`; optional for `site-search`)
+- `UPSTASH_REDIS_REST_TOKEN` (required by `sponsor-likes`; optional for `site-search`)
+- `GEMINI_API_KEY` (required by the indexer; search falls back to full-text when unavailable)
 
 Notes:
 - The hosted Edge Function runtime provides the Supabase project context automatically.
 - Do not expose the service role key in the frontend.
 - CORS is restricted to an explicit `ALLOWED_ORIGINS` whitelist. Update it if you change the production domain or need additional local dev ports.
+- Sponsor likes requires Upstash Redis. Site search uses Redis for shared rate limiting when available and falls back to an instance-local limit if Redis is unavailable.
 
 ## Local Development
 
