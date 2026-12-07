@@ -402,6 +402,37 @@ describe('Search UI Tests', () => {
             expect(empty).not.toBeNull();
         }));
 
+        test('falls back to public pages when the search API fails', async () => withBrowser(async () => {
+            const openTournamentHtml = fs.readFileSync(
+                path.resolve(REPO_ROOT, PAGE_PATHS.openTournamentPlayerAnalysis),
+                'utf8'
+            );
+            await page.evaluate((html) => {
+                window.fetch = async (url) => {
+                    if (String(url).includes('site-search')) {
+                        return { ok: false, status: 500 };
+                    }
+                    if (String(url).includes('open_tournament_player_analysis.html')) {
+                        return { ok: true, text: async () => html };
+                    }
+                    return { ok: false, status: 404 };
+                };
+            }, openTournamentHtml);
+
+            await page.keyboard.down('Control');
+            await page.keyboard.press('KeyK');
+            await page.keyboard.up('Control');
+            await page.waitForTimeout(100);
+
+            const input = await page.$('.search-input');
+            await input.type('公开赛总决赛');
+            await page.waitForSelector('.search-result', { timeout: 10000 });
+
+            const result = await page.$('.search-result');
+            const href = await result.getAttribute('href');
+            expect(href).toContain('open_tournament_player_analysis.html');
+        }));
+
         test('clearing input aborts pending request and hides spinner', async () => withBrowser(async () => {
             await page.evaluate(() => {
                 window._searchFetchStarted = false;
