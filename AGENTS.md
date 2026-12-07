@@ -264,8 +264,8 @@ site_search.js (all pages):
 - Keyboard shortcuts: `Ctrl/Cmd+K` to open, `Esc` to close, `↑↓Enter` to navigate
 - Debounced input (200ms) with fetch abort on rapid typing
 - Client-side excerpt highlighting with `<mark>` tags
-- Rate limiting: 30 queries/minute via Upstash Redis
-- Gemini embedding fallback to FTS-only if API fails
+- Rate limiting: 30 queries/minute via Upstash Redis; use an instance-local limit and FTS-only search if Redis is unavailable
+- API failures or timeouts fall back to local search across public pages; password-protected match review content stays excluded
 - See `rfc/003_hybrid_search.md` for the active architecture
 
 **Password**: 4-digit year (SHA-256 hashed: "1972")
@@ -370,6 +370,7 @@ The old Worker remains in `workers/` for reference and rollback:
 ### Supabase Edge Function
 - CORS is restricted to an explicit `ALLOWED_ORIGINS` whitelist (production GitHub Pages + common local dev ports)
 - IP-based rate limiting prefers infrastructure-set headers (`cf-connecting-ip`, `x-real-ip`) over `X-Forwarded-For` to prevent spoofing
+- Site search uses a 3-second Upstash timeout and falls back to an instance-local rate limit when Redis is unavailable; in that mode it skips Gemini embeddings and uses full-text search
 - Internal errors are logged server-side; clients receive generic `"Internal server error"` messages
 - Write-oriented SQL functions are revoked from `anon`/`public` and granted only to `service_role`
 
