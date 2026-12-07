@@ -15,6 +15,20 @@
 
   const DEBOUNCE_MS = 200;
   const MAX_RESULTS = 10;
+  const API_TIMEOUT_MS = 8000;
+  const LOCAL_PAGE_TIMEOUT_MS = 6000;
+  const LOCAL_SEARCH_PAGES = [
+    { path: 'index.html', title: '烈光少棒赤狐队 | 首页' },
+    { path: 'u10_rules.html', title: '猛虎杯 U10 竞赛章程' },
+    { path: 'pony_u10_rules.html', title: 'PONY U10 竞赛规则' },
+    { path: 'cba_u10_rules.html', title: '中国棒球协会 U10 竞赛规则' },
+    { path: 'tigercup_groupstage.html', title: '猛虎杯小组赛数据分析' },
+    { path: 'tigercup_finalstage.html', title: '猛虎杯决赛数据分析' },
+    { path: 'pony_u10_tianjin.html', title: '天津 PONY U10 数据分析' },
+    { path: 'cba_u10_player_analysis.html', title: '全国青少年棒球锦标赛 U10 球员数据分析' },
+    { path: 'open_tournament_player_analysis.html', title: '全国青少年棒球公开赛总决赛 U10 球员数据分析' },
+    { path: 'sponsor_me.html', title: '赞助赤狐' },
+  ];
 
   let modal = null;
   let input = null;
@@ -22,6 +36,7 @@
   let activeIndex = -1;
   let debounceTimer = null;
   let abortController = null;
+  let localIndexPromise = null;
 
   // ============ CSS Injection ============
   const CSS = `
@@ -368,16 +383,16 @@
   // ============ Search Logic ============
   function onInput() {
     clearTimeout(debounceTimer);
+    if (abortController) {
+      abortController.abort();
+      abortController = null;
+    }
     const query = input.value.trim();
 
     if (!query) {
       resultsContainer.innerHTML = '';
       activeIndex = -1;
       setSpinner(false);
-      if (abortController) {
-        abortController.abort();
-        abortController = null;
-      }
       return;
     }
 
@@ -394,20 +409,47 @@
     if (abortController) abortController.abort();
     const currentController = new AbortController();
     abortController = currentController;
+    let requestTimedOut = false;
+    const timeoutId = window.setTimeout(() => {
+      requestTimedOut = true;
+      currentController.abort();
+    }, API_TIMEOUT_MS);
 
     try {
-      const res = await fetch(
-        `${API_URL}?q=${encodeURIComponent(query)}`,
-        { signal: currentController.signal }
-      );
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = await res.json();
-      renderResults(data.results || [], query);
+      let remoteResults = null;
+      try {
+        const res = await fetch(
+          `${API_URL}?q=${encodeURIComponent(query)}`,
+          { signal: currentController.signal }
+        );
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        if (!Array.isArray(data.results)) throw new Error('Invalid search response');
+        remoteResults = data.results;
+      } catch (err) {
+        if (err.name === 'AbortError' && !requestTimedOut) return;
+      }
+      window.clearTimeout(timeoutId);
+
+      if (remoteResults !== null) {
+        if (abortController === currentController) {
+          renderResults(remoteResults.slice(0, MAX_RESULTS), query);
+        }
+        return;
+      }
+
+      const localResults = await searchLocalPages(query);
+      if (abortController === currentController) {
+        renderResults(localResults, sanitizeLocalQuery(query), true);
+      }
     } catch (err) {
       if (err.name === 'AbortError') return;
-      resultsContainer.innerHTML =
-        '<div class="search-error">搜索服务暂时不可用，请稍后再试</div>';
+      if (abortController === currentController) {
+        resultsContainer.innerHTML =
+          '<div class="search-error">搜索服务暂时不可用，请稍后再试</div>';
+      }
     } finally {
+      window.clearTimeout(timeoutId);
       // Only hide the spinner and clear the controller if this request
       // is still the active one. Prevents a stale (aborted) request from
       // hiding the spinner while a newer request is still in flight.
@@ -418,11 +460,155 @@
     }
   }
 
-  function renderResults(results, query) {
+  function loadLocalIndex() {
+    if (!localIndexPromise) {
+      localIndexPromise = Promise.allSettled(LOCAL_SEARCH_PAGES.map(async (page) => {
+        const controller = new AbortController();
+        const timeoutId = window.setTimeout(() => controller.abort(), LOCAL_PAGE_TIMEOUT_MS);
+        try {
+          const response = await fetch(new URL(page.path, document.baseURI).href, {
+            credentials: 'same-origin',
+            signal: controller.signal,
+          });
+          if (!response.ok) throw new Error(`Unable to load ${page.path}`);
+
+          const html = await response.text();
+          const parsed = new DOMParser().parseFromString(html, 'text/html');
+          const content = parsed.querySelector('main') ||
+            parsed.querySelector('.container') || parsed.body;
+          const pageHeader = parsed.querySelector('header');
+          const pageHeaderText = pageHeader
+            ? (pageHeader.innerText || pageHeader.textContent || '').replace(/\s+/g, ' ').trim()
+            : '';
+          if (pageHeader && content.contains(pageHeader)) pageHeader.remove();
+          content.querySelectorAll(
+            'script, style, nav, footer, iframe, .search-modal, .image-modal'
+          ).forEach((element) => element.remove());
+
+          const sections = Array.from(content.querySelectorAll('section'))
+            .filter((section) => !section.parentElement.closest('section'));
+          const targets = sections.length > 0 ? sections : [content];
+
+          return targets.map((target) => {
+            const heading = target.querySelector('h1, h2, h3');
+            const sectionText = target.innerText || target.textContent || '';
+            const body = [pageHeaderText, sectionText]
+              .filter(Boolean)
+              .join(' ')
+              .replace(/\s+/g, ' ')
+              .trim();
+            return {
+              page_path: page.path,
+              page_title: parsed.title || page.title,
+              section_id: target.id || '',
+              heading: heading ? heading.textContent.trim() : '',
+              body,
+            };
+          }).filter((chunk) => chunk.body);
+        } finally {
+          window.clearTimeout(timeoutId);
+        }
+      }));
+
+      localIndexPromise = localIndexPromise.then((settled) => {
+        const failedLoads = settled.filter((result) => result.status === 'rejected').length;
+        const chunks = settled
+          .filter((result) => result.status === 'fulfilled')
+          .flatMap((result) => result.value);
+        if (chunks.length === 0) {
+          throw new Error('No local pages could be loaded');
+        }
+        if (failedLoads > 0) {
+          console.warn(`Local search index is incomplete (${failedLoads} page loads failed); retrying on the next search`);
+          localIndexPromise = null;
+        }
+        return chunks;
+      }).catch((error) => {
+        localIndexPromise = null;
+        throw error;
+      });
+    }
+    return localIndexPromise;
+  }
+
+  async function searchLocalPages(query) {
+    const chunks = await loadLocalIndex();
+    const terms = sanitizeLocalQuery(query).toLocaleLowerCase().split(/\s+/).filter(Boolean);
+    if (terms.length === 0) return [];
+
+    const matches = [];
+    for (const chunk of chunks) {
+      const title = chunk.page_title.toLocaleLowerCase();
+      const heading = chunk.heading.toLocaleLowerCase();
+      const body = chunk.body.toLocaleLowerCase();
+      let score = 0;
+      let matchedTerms = 0;
+
+      for (const term of terms) {
+        let matched = false;
+        if (title.includes(term)) {
+          score += 12;
+          matched = true;
+        }
+        if (heading.includes(term)) {
+          score += 8;
+          matched = true;
+        }
+        if (body.includes(term)) {
+          score += 2;
+          matched = true;
+        }
+        if (matched) matchedTerms++;
+      }
+
+      if (matchedTerms === 0) continue;
+      if (matchedTerms === terms.length) score += 4;
+
+      const excerpt = buildLocalExcerpt(chunk.body, terms);
+      matches.push({
+        ...chunk,
+        excerpt,
+        url: `${chunk.page_path}${chunk.section_id ? `#${chunk.section_id}` : ''}`,
+        score,
+      });
+    }
+
+    return matches
+      .sort((a, b) => b.score - a.score)
+      .slice(0, MAX_RESULTS);
+  }
+
+  function sanitizeLocalQuery(query) {
+    return query.replace(/[<>]/g, '').trim().slice(0, 200);
+  }
+
+  function buildLocalExcerpt(body, terms) {
+    const lowerBody = body.toLocaleLowerCase();
+    const matchIndexes = terms
+      .map((term) => lowerBody.indexOf(term))
+      .filter((index) => index >= 0);
+    const matchIndex = matchIndexes.length > 0 ? Math.min(...matchIndexes) : -1;
+    const start = matchIndex >= 0 ? Math.max(0, matchIndex - 55) : 0;
+    const end = Math.min(body.length, start + 130);
+    return `${start > 0 ? '…' : ''}${body.slice(start, end)}${end < body.length ? '…' : ''}`;
+  }
+
+  function renderResults(results, query, isLocalFallback = false) {
     activeIndex = -1;
+    resultsContainer.innerHTML = '';
+
+    if (isLocalFallback) {
+      const notice = document.createElement('div');
+      notice.className = 'search-error';
+      notice.textContent = '搜索服务暂时不可用，以下为本地搜索结果';
+      resultsContainer.appendChild(notice);
+    }
 
     if (results.length === 0) {
-      resultsContainer.innerHTML = '<div class="search-empty">未找到相关结果</div>';
+      const emptyState = document.createElement('div');
+      emptyState.className = 'search-empty';
+      emptyState.textContent = '未找到相关结果';
+      resultsContainer.appendChild(emptyState);
       return;
     }
 
@@ -460,7 +646,6 @@
       frag.appendChild(a);
     });
 
-    resultsContainer.innerHTML = '';
     resultsContainer.appendChild(frag);
   }
 

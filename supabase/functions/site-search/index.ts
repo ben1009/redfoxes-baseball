@@ -13,6 +13,10 @@ const ALLOWED_ORIGINS = [
 const GEMINI_MODEL = "gemini-embedding-2";
 const GEMINI_URL = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:embedContent`;
 const TARGET_DIM = 1536;
+const RATE_LIMIT_WINDOW_SECONDS = 60;
+const RATE_LIMIT_MAX_QUERIES = 30;
+const UPSTASH_TIMEOUT_MS = 3000;
+const localRateLimitWindows = new Map<string, { count: number; expiresAt: number }>();
 
 function getCorsHeaders(request: Request) {
   const origin = request.headers.get("origin");
@@ -99,43 +103,78 @@ function getRedisConfig() {
 
 async function redisCommand(parts: string[]) {
   const { url, token } = getRedisConfig();
-  const response = await fetch(`${url}/${parts.map(encodeURIComponent).join("/")}`, {
-    headers: {
-      Authorization: `Bearer ${token}`,
-    },
-  });
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), UPSTASH_TIMEOUT_MS);
+  try {
+    const response = await fetch(`${url}/${parts.map(encodeURIComponent).join("/")}`, {
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      throw new Error(`Redis command failed with ${response.status}`);
+    }
 
-  if (!response.ok) {
-    throw new Error(`Redis command failed with ${response.status}`);
+    const data = await response.json();
+    return data.result;
+  } finally {
+    clearTimeout(timeoutId);
   }
-
-  const data = await response.json();
-  return data.result;
 }
 
-async function isRateLimited(request: Request) {
+async function isRateLimited(request: Request): Promise<{ limited: boolean; shared: boolean }> {
   const ip = getRequestIp(request);
   const key = `rate_search:${ip}`;
-  const windowSeconds = 60;
-  const maxQueries = 30;
+  try {
+    // Atomically initialise the counter with TTL on first creation.
+    // This avoids the race condition where incr succeeds but expire
+    // never runs (e.g. process crash), leaving a permanent key.
+    const initialized = await redisCommand([
+      "set",
+      key,
+      "1",
+      "nx",
+      "ex",
+      RATE_LIMIT_WINDOW_SECONDS.toString(),
+    ]);
+    if (initialized === "OK") {
+      return { limited: false, shared: true };
+    }
 
-  // Atomically initialise the counter with TTL on first creation.
-  // This avoids the race condition where incr succeeds but expire
-  // never runs (e.g. process crash), leaving a permanent key.
-  const initialized = await redisCommand([
-    "set",
-    key,
-    "1",
-    "nx",
-    "ex",
-    windowSeconds.toString(),
-  ]);
-  if (initialized === "OK") {
-    return false;
+    const current = await redisCommand(["incr", key]);
+    return { limited: current > RATE_LIMIT_MAX_QUERIES, shared: true };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Unknown error";
+    console.warn("Upstash unavailable; using instance-local search rate limit:", message);
+    return { limited: isLocallyRateLimited(key), shared: false };
+  }
+}
+
+function isLocallyRateLimited(key: string) {
+  const now = Date.now();
+  const window = localRateLimitWindows.get(key);
+
+  if (window && window.expiresAt > now) {
+    window.count++;
+    return window.count > RATE_LIMIT_MAX_QUERIES;
   }
 
-  const current = await redisCommand(["incr", key]);
-  return current > maxQueries;
+  if (localRateLimitWindows.size >= 1000) {
+    for (const [entryKey, entry] of localRateLimitWindows) {
+      if (entry.expiresAt <= now) localRateLimitWindows.delete(entryKey);
+    }
+    // Preserve active windows. If the bounded fallback table is full, reject
+    // new IPs until an existing window expires instead of letting them reset
+    // their quota by repeatedly forcing an eviction.
+    if (localRateLimitWindows.size >= 1000) return true;
+  }
+
+  localRateLimitWindows.set(key, {
+    count: 1,
+    expiresAt: now + RATE_LIMIT_WINDOW_SECONDS * 1000,
+  });
+  return false;
 }
 
 function truncateEmbedding(embedding: number[], targetDim: number): number[] {
@@ -229,8 +268,8 @@ Deno.serve(async (request) => {
   }
 
   try {
-    const rateLimited = await isRateLimited(request);
-    if (rateLimited) {
+    const rateLimit = await isRateLimited(request);
+    if (rateLimit.limited) {
       return jsonResponse({ error: "Rate limited" }, 429, corsHeaders);
     }
 
@@ -242,7 +281,9 @@ Deno.serve(async (request) => {
       return jsonResponse({ error: "Query is required" }, 400, corsHeaders);
     }
 
-    const embedding = await generateEmbedding(query);
+    // Avoid paid embedding calls while the shared limiter is unavailable.
+    // The database search still works through its full-text branch.
+    const embedding = rateLimit.shared ? await generateEmbedding(query) : null;
     const client = getClient();
 
     const { data, error } = await client.rpc("hybrid_search", {
