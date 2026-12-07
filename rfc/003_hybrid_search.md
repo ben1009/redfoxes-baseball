@@ -821,17 +821,19 @@ For this project, `gemini-embedding-2` offers the best cost/quality ratio, with 
 | Embedding API key exposure | High | Gemini key lives only in Edge Functions and indexing script; never exposed to browser. `site-search` Edge Function calls Gemini for query embedding (1 request per search). `generate-embeddings` calls Gemini for content embedding (batch, internal). |
 | SQL injection via search query | Low | Use parameterized SQL function; query is passed as text parameter only |
 | Search result enumeration | Low | Limit to 10 results; no pagination for now |
-| DDoS / expensive embedding calls | Medium | IP-based rate limiting (same Redis/Upstash as sponsor-likes) |
+| DDoS / expensive embedding calls | Medium | Shared IP-based rate limiting through Redis/Upstash; if Redis is unavailable, the Edge Function uses a bounded instance-local limit and skips Gemini query embeddings |
 | CORS abuse | Low | Whitelist production origin and localhost dev ports only |
 | Content scraping via search API | Low | Results are excerpts, not full page content |
 
 ### Rate Limiting
 
-Reuse the existing Upstash Redis setup:
+Reuse the existing Upstash Redis setup when it is available:
 
 - Key: `rate_search:{ip}`
 - Window: no delay between queries
 - Burst: 30 queries per minute
+- Upstash calls have a 3-second deadline. During an outage, each Edge Function instance applies a 30-query limit per IP and rejects new IPs if its bounded table is full.
+- In this degraded mode, skip Gemini query embeddings and use full-text search to reduce external cost. The instance-local limit is not globally shared.
 
 ---
 
@@ -861,11 +863,12 @@ Assuming ~70 chunks × 1536 dims, re-indexed monthly:
 
 ### 11.3 Fallback Behavior
 
-If the search API fails or is unreachable:
+If the search API fails or times out:
 
-1. Show "搜索服务暂时不可用" message
-2. Do not block page content
-3. Search modal can still be opened; just shows error state
+1. Search the site's public static pages locally and rank matches by page title, heading, and body text.
+2. Do not block page content while the local page index loads.
+3. Keep password-protected `match_review.html` out of the local index.
+4. Show "搜索服务暂时不可用" only if no public pages can be loaded.
 
 ---
 
